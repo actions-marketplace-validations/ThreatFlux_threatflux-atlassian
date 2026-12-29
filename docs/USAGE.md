@@ -20,7 +20,7 @@ the Cargo package version:
 threatflux-atlassian-sdk = { git = "https://github.com/ThreatFlux/threatflux-atlassian.git", rev = "<full-commit-sha>" }
 ```
 
-Current source declares Rust 1.96.0 as its MSRV. Crates.io packages and
+Current source declares Rust 1.97.1 as its MSRV. Crates.io packages and
 [GitHub source or binary releases](https://github.com/ThreatFlux/threatflux-atlassian/releases) are separate channels.
 A release tag can differ from the Cargo package versions embedded in its source, so inspect the tagged manifest when
 exact package provenance matters.
@@ -39,7 +39,7 @@ Optional environment variables:
 - `JIRA_TIMEOUT` (60 seconds by default)
 - `JIRA_HOST_POLICY` (`atlassian-cloud` by default; `allowlist:<host>[,<host>]` for Data Center; `loopback` is refused)
 - `JIRA_VERIFY_SSL` (`true`; only values meaning *enabled* are accepted, and one meaning *disabled* is a hard error)
-- `JIRA_MAX_RETRIES` (stored as `3` by default, but no automatic retries occur)
+- `JIRA_MAX_RETRIES` (defaults to `3` automatic retries for transient Jira REST read failures; use `0` to disable)
 <!-- END ENV_VARS -->
 
 `JIRA_VERIFY_SSL` covers certificate verification only and never the scheme. HTTPS is required whatever it is set to;
@@ -164,11 +164,29 @@ make ci
 - GitHub release tags identify artifact/source releases and can differ from the Cargo package versions embedded in the
   tagged source.
 - GitHub releases attach CycloneDX SBOMs for the SDK and CLI crates.
-- The container image embeds a CycloneDX SBOM at `/usr/share/doc/threatflux-atlassian/sbom.cdx.json`.
-- Release publishing verifies the SDK first, publishes it, waits for crates.io index propagation, then verifies and
-  publishes the CLI.
-- GitHub Actions publishing should use a shared repo/org `CRATES_IO_TOKEN`; `CARGO_REGISTRY_TOKEN` remains supported as
-  a compatibility fallback.
+- The container image embeds a CycloneDX SBOM at `/usr/share/doc/threatflux-atlassian/sbom.cdx.json`. The Docker
+  workflow also keeps an SPDX SBOM of each pushed image as the `sbom.spdx.json` workflow artifact; it is not attached
+  to the GitHub Release, so that job never needs write access to repository contents.
+- The container image runs on distroless Debian 13 (`gcr.io/distroless/cc-debian13:nonroot`) as uid 65532, with no
+  shell or package manager. Its entrypoint is `tini`, so pass the CLI as the command, for example
+  `docker run --rm ghcr.io/threatflux/threatflux-atlassian tflux-atlassian --help` (`app` is the same binary).
+- Release publishing verifies both crates with one multi-package `cargo publish --dry-run`, publishes the SDK, waits
+  for crates.io index propagation, then publishes the CLI. A version that already exists on crates.io is skipped, and
+  a real release whose manifest version differs from the release version fails instead of publishing.
+- Publishing uses [crates.io trusted publishing](https://crates.io/docs/trusted-publishing): the `release.yml` publish
+  job runs in the `crates-io` environment and exchanges its GitHub OIDC identity for a short-lived token through
+  `rust-lang/crates-io-auth-action`. No crates.io API token is stored in GitHub, and dry runs never request one.
+  The `crates-io` environment only deploys from `v*` tags, so a real publish runs from the release tag push (or a
+  dispatch on that tag, `gh workflow run release.yml --ref vX.Y.Z -f version=X.Y.Z`); a real run dispatched on a
+  branch stops at the publish job.
+- Auto Release cuts releases with the `threatflux-automation` GitHub App. `main` is protected, so the App pushes the
+  version bump to `automation/release/auto` and opens a `chore(release): vX.Y.Z` pull request whose CI runs like any other.
+  Explicit manual `patch`, `minor`, or `major` requests use separate
+  `automation/release/manual-<bump>` branches so an automatic patch proposal cannot
+  replace an open manual major/minor release proposal.
+  Once it is merged, the next Auto Release run tags the merged commit as the App, and that tag push starts
+  `release.yml` and `docker.yml`. The GitHub Release keeps the notes Auto Release writes from the conventional commits
+  unless `CHANGELOG.md` has a `## [X.Y.Z]` section for the version.
 
 ## GitHub Action Usage
 
@@ -177,6 +195,10 @@ The shared action is intended for thin per-repo workflows and a committed config
 Its deduplication step runs on enhanced search: it builds a `SearchRequest` and walks `client.search_cursor` against
 `POST /rest/api/3/search/jql`, so it no longer touches the legacy `/rest/api/2/search` route or inherits that
 endpoint's removal risk. Issue creation goes through `client.v3()` against the supported direct issue endpoint.
+
+If a create response leaves the outcome unknown, the Action searches for the exact label written by that request.
+It reports a single matching issue as deduplicated. If the lookup fails, finds multiple matches, or the issue is
+not yet visible in Jira's index, the Action fails and preserves the original error for investigation before retry.
 
 ### Required GitHub variables and secrets
 
@@ -222,6 +244,9 @@ jobs:
 ```
 
 ### Repo config example
+
+Configure rules so each event matches at most one rule. If two rules match the same event, the Action names both
+rules and fails before contacting Jira or writing step outputs. Narrow their event, action, actor, or severity patterns.
 
 Commit a config file such as `.github/threatflux/jira-automation.yml`:
 
@@ -288,17 +313,8 @@ issues labelled by an earlier scheme are still found. They are per rule rather t
 one GitHub event can match several rules routing to different projects, and those rules do not have to
 agree on a policy.
 
-**Part of this surface is schema that arrives ahead of its behaviour, and the loader refuses the part that
-is not wired yet.** What ships today is the dedupe identity and the lookup that reads it. The keys that
-decide what to *write* onto an issue that already exists — `on_existing` beyond its default, and the whole
-`migration` block — are parsed and validated and then rejected, with an error naming the milestone they
-arrive in. They are rejected rather than accepted-and-ignored on purpose: a consumer who is told a key is
-not implemented yet edits their config, while a consumer who believes every duplicate delivery is being
-commented onto its Jira issue, and is wrong, finds out only when somebody asks why the audit trail is
-empty. Nothing consumes these keys in any released version, so nothing that works today is refused.
-
-A config that names none of these keys behaves exactly as it did before, with one exception —
-`dedupe.identity`, called out below.
+The Action uses the configured dedupe identity and any declared legacy label formats when looking for an
+existing issue. It rejects settings that require update or adoption behavior still under development.
 
 #### What ships today
 
@@ -342,7 +358,6 @@ Setting any of these fails the config load today. The error names the key and th
 | `update.when_resolved` | M4 |
 | `migration.adopt` | M4 |
 | `migration.summary_fallback` | M4 |
-| `migration.legacy_labels` | M4 |
 <!-- END ACTION_CONFIG_GATED_KEYS -->
 
 `on_existing` will be what the rule does with an issue it finds instead of creating one. `noop` — the
@@ -369,7 +384,7 @@ any dedupe label existed. It will stay off by default because `summary ~ "..."` 
 will happily return a different issue sharing words with this one; when it is on, a summary-only match is
 kept only if the summary is byte-for-byte the one this rule renders.
 
-`migration.legacy_labels` will declare label formats to recognise, in precedence order, in addition to the
+`migration.legacy_labels` declares label formats to recognise, in precedence order, in addition to the
 two the lookup registers on its own — the canonical label and the SHA-256/12 label this Action wrote
 through `0.4.x`. Those two need no configuration and are queried today. Every parameter of the hashed
 preimage is a key because none of them can be inferred from a label string, and a wrong guess in a release
@@ -377,23 +392,17 @@ costs a release cycle where a wrong guess here costs an edit. Declare a format o
 strings and the events that produced them; a format that is close but not exact matches nothing, and
 nothing is what a missed match looks like.
 
-A format can still be worked out today, and should be: the `dedupe-label` subcommand takes a candidate
-format on the command line rather than from the config, prints every label the ladder would ask for and the
-exact JQL it would ask with, and touches no network. Run a candidate against a real delivery and a real
-Jira label until they match, then keep it for M4. See the Action's README for the invocation.
+The `dedupe-label` subcommand includes each rule's configured formats and any `--legacy` candidates.
+It prints the labels and JQL without contacting Jira. Compare the output against an existing Jira label before
+adding a candidate to production configuration. See the Action's README for the invocation.
 
-The shape those keys take when they land:
+For example, add a verified SHA-256/16 format to a rule:
 
 ```yaml
-# Every key in this block fails the config load today. It is the schema M4 will read.
+# Include the rule's existing when, extract, and jira settings.
 rules:
   - id: dependabot-high-issues
-    on_existing: update_and_comment
-    update:
-      when_resolved: reconcile
     migration:
-      adopt: true
-      summary_fallback: false
       legacy_labels:
         - id: acme-sha256-16
           digest: sha256
@@ -409,7 +418,7 @@ rules:
 
 | Legacy entry key | Meaning | Default |
 |---|---|---|
-| `id` | Name this format is reported under; unique within the rule | required |
+| `id` | Name this format is reported under. Use a unique ID within the rule and its CLI candidates. | required |
 | `digest` | Hash the preimage is run through | required |
 | `hex_chars` | Leading hex characters of the digest the label keeps | required |
 | `fields` | Event field paths, in the order the preimage joins them | required |
@@ -417,6 +426,8 @@ rules:
 | `separator` | Text between the prefix and the truncated digest | `-` |
 | `joiner` | Text the preimage values are joined with | a newline |
 | `preimage_prefix` | Whether, and where, the prefix joins the preimage | `excluded` |
+
+`v0-sha256-12` is reserved for the built-in SHA-256/12 format.
 
 #### The values each key admits
 

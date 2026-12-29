@@ -1,64 +1,47 @@
+---
 # ThreatFlux Dependabot Configuration
-# Automated dependency updates
+# Routine version updates are grouped into one nightly pull request.
 # Version: 1.0.0
 
 version: 2
+multi-ecosystem-groups:
+  nightly-dependencies:
+    schedule:
+      interval: cron
+      # Fridays, after the crates this repository uses update and release from Monday.
+      cronjob: "0 6 * * 5"
+      timezone: "UTC"
+    commit-message:
+      prefix: "chore(deps)"
+
 updates:
   # Rust dependencies
   - package-ecosystem: "cargo"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "UTC"
-    open-pull-requests-limit: 10
-    groups:
-      # Group minor and patch updates
-      rust-minor-patch:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
+    patterns: ["*"]
+    multi-ecosystem-group: "nightly-dependencies"
+    # crate-chain.yml moves these once their releases settle. Security updates still open here.
+    ignore:
+      - dependency-name: "fluxencrypt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     labels:
       - "dependencies"
       - "rust"
-    commit-message:
-      prefix: "chore(deps)"
-    reviewers:
-      - "wroersma"
 
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "UTC"
-    open-pull-requests-limit: 5
-    groups:
-      github-actions:
-        patterns:
-          - "*"
+    patterns: ["*"]
+    multi-ecosystem-group: "nightly-dependencies"
     labels:
       - "dependencies"
       - "github-actions"
-    commit-message:
-      prefix: "chore(ci)"
 
   # Docker (if Dockerfile exists)
   - package-ecosystem: "docker"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "UTC"
-    open-pull-requests-limit: 3
+    patterns: ["*"]
+    multi-ecosystem-group: "nightly-dependencies"
     labels:
       - "dependencies"
       - "docker"
-    commit-message:
-      prefix: "chore(docker)"

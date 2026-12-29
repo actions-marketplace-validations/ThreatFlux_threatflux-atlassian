@@ -1,56 +1,66 @@
-# ThreatFlux Atlassian Dockerfile
-# Multi-stage build for the `tflux-atlassian` CLI.
+# ThreatFlux Atlassian static-musl runtime.
+# These Rustls-only binaries need no shell or shared native runtime libraries.
+# Build checks require maintained system musl, static PIE and no dynamic loader.
+# CA data and its Debian package record travel together from the same stage.
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS certificates
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20250419+deb13u1 \
+    && dpkg-query -s ca-certificates > /ca-certificates.status \
+    && rm -rf /var/lib/apt/lists/*
 
-FROM rust:1.97.1-bookworm@sha256:14bc9c5966e7b3a385794b3d5389a8765668342025fbcc7b2e3d2866ac4bd8c3 AS rust-base
+FROM rust:1.101.0-alpine3.24@sha256:2f9eeb0e956710d5c1b119d41ce874662fbfa2e53cf9dd05b8e78584c16ab013 AS builder
 
-ARG VERSION=0.0.0
-ARG BUILD_DATE=unknown
-ARG VCS_REF=unknown
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+
+# Install the source-requested components as root before unprivileged builds.
+ENV RUST_VERSION=1.101.0
+RUN rustup component add --toolchain 1.101.0 clippy rustfmt llvm-tools-preview \
+    && rustup default 1.101.0 \
+    && test "$(rustc --version | cut -d ' ' -f 2)" = "1.101.0"
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+# hadolint ignore=DL3018
+RUN apk add --no-cache build-base binutils cmake perl tini-static
+WORKDIR /build
+COPY Cargo.toml Cargo.lock rust-toolchain.toml README.md LICENSE ./
+COPY crates/ crates/
+COPY examples/ examples/
 ARG BINARY_NAME=tflux-atlassian
 ARG BINARY_PACKAGE=threatflux-atlassian-cli
 ARG SBOM_MANIFEST_PATH=crates/threatflux-atlassian-cli/Cargo.toml
-ARG OCI_IMAGE_TITLE=ThreatFlux Atlassian CLI
-ARG OCI_IMAGE_DESCRIPTION=ThreatFlux Atlassian Rust workspace
-ARG OCI_IMAGE_VENDOR=ThreatFlux
-ARG OCI_IMAGE_SOURCE=https://github.com/ThreatFlux/threatflux-atlassian
+RUN build_target="$(rustc -vV | sed -n 's/^host: //p')" && \
+    mkdir -p /native-unwind /out/bin /out/doc /out/etc /out/data && \
+    cp "$(rustc --print sysroot)/lib/rustlib/${build_target}/lib/self-contained/libunwind.a" /native-unwind/ && \
+    RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=no -C linker=cc -C relocation-model=pic -C link-arg=-static-pie -L native=/native-unwind -C link-arg=-Wl,-Map=/native-link.map" \
+      cargo build --locked --release --target "${build_target}" -p "${BINARY_PACKAGE}" --bin "${BINARY_NAME}" --all-features && \
+    cp "target/${build_target}/release/${BINARY_NAME}" /out/bin/app && \
+    if [ "${BINARY_NAME}" != app ]; then ln -s app "/out/bin/${BINARY_NAME}"; fi && \
+    musl_archive="$(grep -oE '/[^[:space:](]+/libc\.a' /native-link.map | sort -u)" && \
+    test "$(readlink -f "${musl_archive}")" = /usr/lib/libc.a && \
+    readelf -h /out/bin/app | grep -q 'Type:.*DYN' && \
+    for executable in /out/bin/app /sbin/tini-static; do \
+      if readelf -l "${executable}" | grep -q INTERP || readelf -d "${executable}" | grep -q NEEDED; then \
+        echo "Dynamic runtime dependency in ${executable}" >&2; exit 1; \
+      fi; \
+    done && \
+    printf 'nonroot:x:65532:65532:nonroot:/data:/sbin/nologin\n' > /out/etc/passwd && \
+    printf 'nonroot:x:65532:nonroot\n' > /out/etc/group && \
+    { rustc -vV; cargo tree --locked -p aws-lc-sys --depth 0; apk list --installed musl musl-dev tini-static; \
+       sha256sum /usr/lib/libc.a /sbin/tini-static /native-unwind/libunwind.a; \
+       grep -oE '/[^[:space:](]+/libc\.a' /native-link.map | sort -u; } > /out/doc/native-build.txt
+RUN cargo install cargo-cyclonedx --locked --version 0.5.10 && \
+    cargo cyclonedx --manifest-path "${SBOM_MANIFEST_PATH}" --all-features \
+      --format json --spec-version 1.5 --override-filename cli-sbom && \
+    find /build -name cli-sbom.json -exec cp {} /out/doc/sbom.cdx.json \; -quit && \
+    test -s /out/doc/sbom.cdx.json
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-FROM rust-base AS builder
-
-ARG BINARY_NAME
-ARG BINARY_PACKAGE
-ARG SBOM_MANIFEST_PATH
-
-RUN useradd -m -u 1000 builder
-USER builder
-WORKDIR /build
-
-COPY --chown=builder:builder . .
-
-RUN cargo build --release -p "${BINARY_PACKAGE}" --bin "${BINARY_NAME}" --all-features
-
-RUN cargo install cargo-cyclonedx --locked --version 0.5.8 && \
-    cargo cyclonedx \
-      --manifest-path "${SBOM_MANIFEST_PATH}" \
-      --all-features \
-      --format json \
-      --spec-version 1.5 \
-      --override-filename "${BINARY_NAME}-sbom" && \
-    find /build -name "${BINARY_NAME}-sbom.json" -exec cp {} /build/sbom.cdx.json \; -quit
-
-FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS runtime
-
+FROM scratch AS runtime
 ARG VERSION=0.0.0
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
-ARG BINARY_NAME=tflux-atlassian
-ARG OCI_IMAGE_TITLE=ThreatFlux Atlassian CLI
-ARG OCI_IMAGE_DESCRIPTION=ThreatFlux Atlassian Rust workspace
+ARG OCI_IMAGE_TITLE="ThreatFlux Atlassian CLI"
+ARG OCI_IMAGE_DESCRIPTION="ThreatFlux Atlassian Rust workspace"
 ARG OCI_IMAGE_VENDOR=ThreatFlux
 ARG OCI_IMAGE_SOURCE=https://github.com/ThreatFlux/threatflux-atlassian
 
@@ -62,24 +72,16 @@ LABEL org.opencontainers.image.title="${OCI_IMAGE_TITLE}" \
       org.opencontainers.image.vendor="${OCI_IMAGE_VENDOR}" \
       org.opencontainers.image.source="${OCI_IMAGE_SOURCE}"
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libssl3 \
-    tini \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /usr/share/doc/threatflux-atlassian \
-    && useradd -m -u 1000 app
-
-COPY --from=builder /build/target/release/${BINARY_NAME} /usr/local/bin/app
-COPY --from=builder /build/sbom.cdx.json /usr/share/doc/threatflux-atlassian/sbom.cdx.json
-
-RUN chown -R app:app /usr/local/bin/app /usr/share/doc/threatflux-atlassian
-
-USER app
-WORKDIR /home/app
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD ["/usr/local/bin/app", "--version"]
-
+COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=certificates /ca-certificates.status /var/lib/dpkg/status.d/ca-certificates
+COPY --from=builder /out/bin/ /usr/local/bin/
+COPY --from=builder /out/doc/ /usr/share/doc/threatflux-atlassian/
+COPY --from=builder /out/etc/ /etc/
+COPY --from=builder /sbin/tini-static /usr/bin/tini
+COPY --from=builder --chown=65532:65532 /out/data/ /data/
+USER 65532:65532
+WORKDIR /data
+ENV RUST_LOG=info
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD ["/usr/local/bin/app", "--version"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/usr/local/bin/app"]

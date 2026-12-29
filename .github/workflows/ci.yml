@@ -4,9 +4,12 @@
 
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
     paths-ignore:
       - "**.md"
       - "LICENSE"
@@ -18,20 +21,28 @@ on:
   # green. A documentation-only change pays a few CI minutes; the alternative is
   # that it cannot merge at all.
   pull_request:
-    branches: [main, dev]
+    branches: [main]
   schedule:
     - cron: "0 0 * * 0" # Weekly on Sunday at midnight UTC
   workflow_dispatch:
 
+# Superseded pull request runs are cancelled. Other events are grouped per
+# commit, so a main-branch run that gates auto-release is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  RUSTUP_TOOLCHAIN: 1.101.0
   RUST_BACKTRACE: 1
   RUSTFLAGS: -D warnings
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
   RUSTUP_MAX_RETRIES: 10
-  RUST_STABLE_VERSION: 1.97.1
-  RUST_MSRV_VERSION: 1.96.0
+  RUST_STABLE_VERSION: 1.101.0
+  RUST_MSRV_VERSION: 1.97.1
 
 jobs:
   # ==========================================================================
@@ -47,10 +58,15 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
           components: rustfmt, clippy
+
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -63,8 +79,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
+      - name: Check container publication ordering
+        run: python3 -m unittest discover -s scripts -p test_container_publish_policy.py
+
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check release source trust boundary
+        run: python3 scripts/check_release_ref.py --self-test
+
+      - name: Check unsafe inventory report validation
+        run: python3 scripts/check_geiger_report.py --self-test
 
       # The lint levels live in [workspace.lints.clippy] and are deliberately not
       # repeated below. A crate-root `#![allow(clippy::all)]` outranks a
@@ -93,7 +118,7 @@ jobs:
           python3 scripts/check_advisory_ignores.py
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
   # ==========================================================================
   # Test Suite - Cross-platform testing
@@ -122,6 +147,8 @@ jobs:
             runner: windows-latest
             rust: stable
     continue-on-error: ${{ matrix.rust == 'nightly' }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust == 'stable' && '1.101.0' || matrix.rust }}
 
     steps:
       - name: Checkout
@@ -130,9 +157,22 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Verify selected compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          actual=$(rustc --version | cut -d ' ' -f 2)
+          case "$RUSTUP_TOOLCHAIN" in
+            beta) [[ "$actual" == *-beta* ]] ;;
+            nightly) [[ "$actual" == *-nightly* ]] ;;
+            *) test "$actual" = "$RUSTUP_TOOLCHAIN" ;;
+          esac
 
       - name: Install dependencies (Ubuntu)
         if: matrix.os == 'linux'
@@ -144,7 +184,7 @@ jobs:
         if: matrix.os == 'macos'
         run: |
           brew install openssl@3
-          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> $GITHUB_ENV
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -154,18 +194,18 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ matrix.rust }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.rust }}-cargo-
+            ${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-cargo-
 
       - name: Build
-        run: cargo build --all-features --verbose
+        run: cargo build --locked --workspace --all-features --verbose
 
       - name: Run tests
-        run: cargo test --all-features --verbose
+        run: cargo test --locked --workspace --all-features --verbose
 
       - name: Run doc tests
-        run: cargo test --doc --all-features
+        run: cargo test --locked --workspace --doc --all-features
 
   # ==========================================================================
   # MSRV Check
@@ -173,6 +213,8 @@ jobs:
   msrv:
     name: MSRV Check
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.97.1
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,9 +222,22 @@ jobs:
           persist-credentials: false
 
       - name: Install MSRV toolchain
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: ${{ env.RUST_MSRV_VERSION }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Verify selected MSRV compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          actual=$(rustc --version | cut -d ' ' -f 2)
+          case "$RUSTUP_TOOLCHAIN" in
+            beta) [[ "$actual" == *-beta* ]] ;;
+            nightly) [[ "$actual" == *-nightly* ]] ;;
+            *) test "$actual" = "$RUSTUP_TOOLCHAIN" ;;
+          esac
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -194,7 +249,7 @@ jobs:
           key: ${{ runner.os }}-msrv-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check MSRV
-        run: cargo +${{ env.RUST_MSRV_VERSION }} check --workspace --all-features
+        run: cargo check --locked --workspace --all-targets --all-features
 
   # ==========================================================================
   # Feature Checks
@@ -210,14 +265,19 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
 
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
+
       - name: Install cargo-hack
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2.85.10
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-hack
+          tool: cargo-hack@0.6.47
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -227,16 +287,16 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-features-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-1.101.0-features-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check no default features
-        run: cargo check --workspace --no-default-features
+        run: cargo check --locked --workspace --no-default-features
 
       - name: Check all features
-        run: cargo check --workspace --all-features
+        run: cargo check --locked --workspace --all-features
 
       - name: Check feature combinations
-        run: cargo hack check --workspace --feature-powerset --no-dev-deps --exclude-no-default-features
+        run: cargo hack check --locked --workspace --all-targets --feature-powerset
 
       # `encrypted-env` is the only feature that gates dependencies, so it is the
       # only one whose gate can silently stop holding: `default-features = false`
@@ -248,10 +308,10 @@ jobs:
           python3 scripts/check_dep_gate.py
 
       # The refusals that fire when `encrypted-env` is off are unreachable from
-      # `cargo test --all-features`, which is every other test invocation in this
+      # `cargo test --locked --workspace --all-features`, which is every other test invocation in this
       # workflow.
       - name: Test the SDK without encrypted-env
-        run: cargo test -p threatflux-atlassian-sdk --no-default-features --features direct,remote
+        run: cargo test --locked -p threatflux-atlassian-sdk --no-default-features --features direct,remote
 
   # ==========================================================================
   # Documentation
@@ -267,20 +327,25 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
+
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
 
       - name: Check documentation drift and local links
         run: python3 scripts/check_docs.py
 
       - name: Build documentation
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --locked --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
       - name: Test documentation examples
-        run: cargo test --doc --all-features
+        run: cargo test --locked --workspace --doc --all-features
 
   # ==========================================================================
   # Benchmarks
@@ -296,9 +361,14 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
+
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -308,10 +378,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-bench-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-1.101.0-bench-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check benchmarks compile
-        run: cargo bench --all-features --no-run
+        run: cargo bench --locked --workspace --all-features --no-run
 
   # ==========================================================================
   # Code Coverage
@@ -320,6 +390,9 @@ jobs:
     name: Code Coverage
     runs-on: ubuntu-latest
     needs: test
+    permissions:
+      contents: read
+      id-token: write # Codecov OIDC upload; no CODECOV_TOKEN secret is used.
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -327,15 +400,20 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
           components: llvm-tools-preview
 
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
+
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2.85.10
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.4
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -345,16 +423,27 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-coverage-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-1.101.0-coverage-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Generate coverage
-        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+        run: |
+          cargo llvm-cov --locked --all-features --workspace --lcov --output-path lcov.info
+          test -s lcov.info
+
+      - name: Preserve coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-lcov
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
+          version: v11.3.2
+          use_oidc: true
           files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
   # ==========================================================================
@@ -363,17 +452,26 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [quick-check, test, msrv, features, docs, bench]
+    needs: [quick-check, test, msrv, features, docs, bench, coverage]
     if: always()
     steps:
       - name: Check all jobs
+        env:
+          QUICK_CHECK_RESULT: ${{ needs.quick-check.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+          FEATURES_RESULT: ${{ needs.features.result }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+          BENCH_RESULT: ${{ needs.bench.result }}
+          COVERAGE_RESULT: ${{ needs.coverage.result }}
         run: |
-          if [[ "${{ needs.quick-check.result }}" != "success" || \
-                "${{ needs.test.result }}" != "success" || \
-                "${{ needs.msrv.result }}" != "success" || \
-                "${{ needs.features.result }}" != "success" || \
-                "${{ needs.docs.result }}" != "success" || \
-                "${{ needs.bench.result }}" != "success" ]]; then
+          if [[ "${QUICK_CHECK_RESULT}" != "success" || \
+                "${TEST_RESULT}" != "success" || \
+                "${MSRV_RESULT}" != "success" || \
+                "${FEATURES_RESULT}" != "success" || \
+                "${DOCS_RESULT}" != "success" || \
+                "${BENCH_RESULT}" != "success" || \
+                "${COVERAGE_RESULT}" != "success" ]]; then
             echo "One or more required jobs failed"
             exit 1
           fi

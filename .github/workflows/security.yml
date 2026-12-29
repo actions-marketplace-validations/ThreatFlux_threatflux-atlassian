@@ -4,18 +4,29 @@
 
 name: Security
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
-    branches: [main, dev]
+    branches: [main]
   schedule:
     - cron: "0 3 * * 1" # Weekly on Monday at 3 AM UTC
   workflow_dispatch:
 
+# Superseded pull request runs are cancelled. Other events are grouped per
+# commit, so a main-branch run that gates auto-release is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: 1.97.1
+  CARGO_BUILD_JOBS: 2
+  RUSTUP_TOOLCHAIN: 1.101.0
+  RUST_VERSION: 1.101.0
 
 jobs:
   # ==========================================================================
@@ -31,14 +42,18 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
+
       - name: Install cargo-audit
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2.85.10
-        with:
-          tool: cargo-audit
+        # This version has no hash entry in the pinned binary installer manifest.
+        run: cargo install --locked --version 0.23.0 cargo-audit
 
       # The ignore list is `.cargo/audit.toml`, not a flag. cargo-deny cannot
       # read that file, so `deny.toml` keeps its own copy and this checker fails
@@ -53,14 +68,16 @@ jobs:
         run: cargo audit
 
       - name: Generate audit report
-        run: cargo audit --json > audit-report.json
-        continue-on-error: true
+        run: |
+          cargo audit --json > audit-report.json
+          python3 -m json.tool audit-report.json > /dev/null
 
       - name: Upload audit report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: audit-report
           path: audit-report.json
+          if-no-files-found: error
           retention-days: 30
 
   # ==========================================================================
@@ -76,67 +93,37 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2.85.10
-        with:
-          tool: cargo-deny
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
 
-      # Ahead of the fallback below, so a missing deny.toml is reported as a
-      # missing policy file rather than as a generated one that happens to
-      # suppress nothing.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny@0.22.3
+
+      # The checked-in policy is authoritative; never synthesize a fallback.
       - name: Check advisory ignore lists
         run: |
           python3 scripts/check_advisory_ignores.py --self-test
           python3 scripts/check_advisory_ignores.py
 
-      - name: Create deny.toml if missing
-        run: |
-          if [ ! -f deny.toml ]; then
-            cat > deny.toml << 'EOF'
-          [licenses]
-          confidence-threshold = 0.8
-          allow = [
-            "MIT",
-            "Apache-2.0",
-            "Apache-2.0 WITH LLVM-exception",
-            "BSD-2-Clause",
-            "BSD-3-Clause",
-            "ISC",
-            "Unicode-DFS-2016",
-            "CC0-1.0",
-            "Zlib",
-            "Unicode-3.0",
-            "MPL-2.0",
-          ]
-          deny = [
-            "GPL-2.0",
-            "GPL-3.0",
-            "AGPL-3.0",
-          ]
-
-          [sources]
-          unknown-registry = "warn"
-          unknown-git = "warn"
-
-          [advisories]
-          db-path = "~/.cargo/advisory-db"
-          db-urls = ["https://github.com/rustsec/advisory-db"]
-          yanked = "warn"
-          EOF
-          fi
+      - name: Require dependency policy
+        run: test -s deny.toml
 
       - name: Check licenses
-        run: cargo deny check licenses
+        run: cargo deny --locked --workspace --all-features check licenses
 
       - name: Check advisories
-        run: cargo deny check advisories
+        run: cargo deny --locked --workspace --all-features check advisories
 
-      - name: Check bans
-        run: cargo deny check bans
+      - name: Check bans (informational findings)
+        run: cargo deny --locked --workspace --all-features check bans
         continue-on-error: true
 
   # ==========================================================================
@@ -152,23 +139,28 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
+
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2.85.10
-        with:
-          tool: cargo-cyclonedx@0.5.8
+        # This version has no hash entry in the pinned binary installer manifest.
+        run: cargo install --locked --version 0.5.10 cargo-cyclonedx
 
       - name: Generate SBOM
         run: make sbom
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: sbom/*.json
+          if-no-files-found: error
           retention-days: 30
 
   # ==========================================================================
@@ -187,15 +179,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: TruffleHog Scan
-        uses: trufflesecurity/trufflehog@6f3c981e7b77f235fd2702dd74af25fc4b72bf11 # v3.96.0
+      - name: TruffleHog Scan (informational findings)
+        uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
         with:
+          version: 3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca
           extra_args: --only-verified
         continue-on-error: true
 
       - name: Install Gitleaks
         env:
-          GITLEAKS_VERSION: "8.30.0"
+          GITLEAKS_VERSION: "8.30.1"
         run: |
           set -euo pipefail
           archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
@@ -217,7 +210,7 @@ jobs:
             --report-path gitleaks.sarif
 
       - name: Upload Gitleaks results
-        uses: github/codeql-action/upload-sarif@0c0c5dc2f136b98cb0537075ccfa21f94cd9a63e # codeql-bundle-v2.24.3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: gitleaks.sarif
         if: always() && hashFiles('gitleaks.sarif') != ''
@@ -235,17 +228,40 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
-      - name: Install cargo-geiger
-        run: cargo install cargo-geiger
-        continue-on-error: true
+      - name: Verify selected compiler
+        run: |
+          rustc --version --verbose
+          cargo --version
 
-      - name: Check unsafe code
-        run: cargo geiger --all-features || true
-        continue-on-error: true
+      - name: Install cargo-geiger
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-geiger@0.14.0
+
+      - name: Collect unsafe code inventory (informational findings)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/geiger
+        run: |
+          set -euo pipefail
+          mkdir -p geiger-reports
+          for package in threatflux-atlassian-sdk threatflux-atlassian-cli threatflux-atlassian-action threatflux-atlassian-testkit; do
+            (cd "crates/$package" && cargo geiger --locked --all-features --package "$package" --output-format Json) \
+              > "geiger-reports/$package.json" 2> "geiger-reports/$package.stderr"
+            python3 scripts/check_geiger_report.py "geiger-reports/$package.json" "$package"
+          done
+
+      - name: Retain unsafe code inventory and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: geiger-inventory
+          path: geiger-reports
+          if-no-files-found: error
+          retention-days: 5
 
   # ==========================================================================
   # OSSF Scorecard
@@ -266,7 +282,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Scorecard
-        uses: ossf/scorecard-action@2d1146689b8cda280b9bc96326124645441f03bc # v2.4.4
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: scorecard.sarif
           results_format: sarif
@@ -279,15 +295,22 @@ jobs:
   security-success:
     name: Security Success
     runs-on: ubuntu-latest
-    needs: [audit, deny, supply-chain, secrets]
+    needs: [audit, deny, supply-chain, secrets, unsafe-check]
     if: always()
     steps:
       - name: Check security jobs
+        env:
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          DENY_RESULT: ${{ needs.deny.result }}
+          SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          UNSAFE_CHECK_RESULT: ${{ needs.unsafe-check.result }}
         run: |
-          if [[ "${{ needs.audit.result }}" != "success" || \
-                "${{ needs.deny.result }}" != "success" || \
-                "${{ needs.supply-chain.result }}" != "success" || \
-                "${{ needs.secrets.result }}" != "success" ]]; then
+          if [[ "${AUDIT_RESULT}" != "success" || \
+                "${DENY_RESULT}" != "success" || \
+                "${SUPPLY_CHAIN_RESULT}" != "success" || \
+                "${SECRETS_RESULT}" != "success" || \
+                "${UNSAFE_CHECK_RESULT}" != "success" ]]; then
             echo "Security checks failed"
             exit 1
           fi

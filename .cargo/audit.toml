@@ -11,14 +11,5 @@
 # when a `--ignore RUSTSEC-...` flag reappears on a command line.
 
 [advisories]
-ignore = [
-    # Marvin attack (timing side channel) in `rsa` 0.9.x, which reaches this
-    # workspace only through `fluxencrypt`. `patched = []`: no fixed release of
-    # `rsa` exists, so there is nothing to upgrade to. The SDK's `encrypted-env`
-    # feature makes that path optional -- an SDK consumer on
-    # `default-features = false` and the GitHub Action never link it -- but the
-    # CLI encrypts credentials itself and the SDK's default `full` set keeps the
-    # feature on, so `rsa` is still in the published default graph and the ignore
-    # is still load-bearing.
-    "RUSTSEC-2023-0071",
-]
+# FluxEncrypt 0.8 requires patched RSA 0.10; no advisory exception is needed.
+ignore = []

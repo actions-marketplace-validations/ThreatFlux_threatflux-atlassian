@@ -46,9 +46,9 @@
 //! ## Configuration and transport
 //!
 //! [`AtlassianConfig`] defaults to a 60-second timeout, TLS certificate verification,
-//! three stored retry attempts, and a one-second stored retry delay. The retry values
-//! are not executed automatically; callers own backoff and write
-//! idempotency. A custom PEM or DER root certificate can be added with
+//! and up to three automatic retries for transient Jira REST read failures with
+//! a one-second initial backoff. Callers own write reconciliation and idempotency.
+//! A custom PEM or DER root certificate can be added with
 //! [`AtlassianConfig::with_cert_path`].
 //!
 //! The reqwest client uses rustls and disables system proxy discovery. Proxy
@@ -90,6 +90,7 @@ pub use client::AtlassianClient;
 pub use config::{AtlassianConfig, AtlassianConfigBuilder, HostPolicy};
 pub use error::{AtlassianError, DiagnosticsPolicy, ResponseDiagnostics, Result};
 pub use jql::{JqlBuilder, JqlError, JqlOrder};
+pub use oauth_timestamp::{OAuthTimestamp, ParseOAuthTimestampError};
 pub use remote_client::AtlassianRemoteClient;
 // Named rather than globbed: `types::*` below already claims the unqualified
 // namespace, and a glob here would make any future name collision between the
@@ -108,7 +109,9 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod jql;
+mod oauth_timestamp;
 pub mod remote_client;
+mod retry;
 pub mod search;
 pub mod secret;
 pub mod types;
@@ -134,7 +137,7 @@ mod tests {
 
     #[test]
     fn test_version() {
-        assert!(!version().is_empty());
+        assert_ne!(version(), "");
     }
 
     #[test]
